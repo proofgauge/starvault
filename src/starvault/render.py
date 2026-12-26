@@ -101,7 +101,8 @@ class StarField:
         hot = rng.random(len(v)) < np.clip(0.6 - 0.075 * mag, 0.02, 0.75)
         hot_p = np.array([0.01, 0.14, 0.30, 0.24, 0.16, 0.10, 0.05])
         cls = np.where(hot, rng.choice(len(_SPECTRAL), size=len(v), p=hot_p), cls)
-        temp = np.array([rng.uniform(_SPECTRAL[c][1], _SPECTRAL[c][2]) for c in cls]) if len(cls) else cls
+        limits = np.asarray(_SPECTRAL)[cls, 1:3]
+        temp = rng.uniform(limits[:, 0], limits[:, 1])
         self.dir, self.mag, self.temp = v, mag, np.asarray(temp, dtype=np.float64)
         self.phase = rng.random(len(v))
         self.phase2 = rng.random(len(v))
@@ -151,10 +152,20 @@ class SkyScene:
         self._cache: dict[tuple[int, int], dict] = {}
 
     def _static(self, width: int, height: int) -> dict:
+        if any(isinstance(n, bool) or not isinstance(n, Integral) or n < 2 for n in (width, height)):
+            raise ValueError("width and height must be integers of at least 2 pixels")
         key = (width, height)
-        if key not in self._cache:
-            self._cache[key] = self._build_static(width, height)
-        return self._cache[key]
+        layers = self._cache.get(key)
+        if layers is None:
+            # Release the old resolution before building the next preview.
+            self.clear_cache()
+            layers = self._build_static(width, height)
+            self._cache = {key: layers}
+        return layers
+
+    def clear_cache(self) -> None:
+        """Release retained layers without changing seed or render settings."""
+        self._cache.clear()
 
     # ------------------------------------------------------------------ background
     def _sky_background(self, x, y) -> np.ndarray:
@@ -400,7 +411,13 @@ class SkyScene:
         st["background"] = background
         st["moon_mask"] = moon_mask
         terr, snow, far, detail = self._terrain_mask(width, height, x, y, aspect)
-        st["terrain"], st["snow"], st["far"], st["detail"] = terr, snow, far, detail
+        st["terrain"] = terr
+        rows = np.flatnonzero(terr.any(axis=1))
+        band = slice(int(rows[0]), int(rows[-1]) + 1) if rows.size else slice(0, 0)
+        st["terrain_band"] = band
+        if rows.size:
+            colors = self._terrain_colors(st, band, snow, far, detail)
+            st["terrain_rgb"] = colors * terr[band, :, None]
         st["stars"] = StarField(self.seed + 1, p.star_density, galactic=p.milkyway > 0.3 or p.mode == "nebula",
                                 boost=p.milkyway_star_boost, mw_angle_deg=p.mw_angle_deg)
         st["meteors"] = self._meteor_events()
@@ -663,30 +680,39 @@ class SkyScene:
         return img
 
     def _apply_terrain(self, img: np.ndarray, st: dict) -> np.ndarray:
-        p = self.p
-        x, y = st["x"], st["y"]
-        terr = st["terrain"]
-        if not terr.any():
+        band = st["terrain_band"]
+        if band.stop == 0:
             return img
+        out = img.copy()
+        out[band] *= 1 - st["terrain"][band, :, None]
+        out[band] += st["terrain_rgb"]
+        return out
+
+    def _terrain_colors(self, st: dict, band: slice, snow: np.ndarray, far: np.ndarray,
+                        detail: dict) -> np.ndarray:
+        """Shade only occupied rows once. Blur masks before cropping their edges."""
+        p = self.p
+        height = st["y"].shape[0]
+        x, y = st["x"][band], st["y"][band]
+        terr = st["terrain"][band]
         sil = np.array([0.0006, 0.0007, 0.0011])
-        terr_col = np.broadcast_to(sil, img.shape).copy()
+        terr_col = np.broadcast_to(sil, (*terr.shape, 3))
         if p.terrain == "mesas":
             # faint airglow rim along the canyon edge, and subtle rock texture on the near floor
-            far_only = np.clip(st["far"] - 0.0, 0, 1)
-            floor_mask = np.clip(terr - st["far"], 0, 1)
+            far_only = np.clip(far[band], 0, 1)
+            floor_mask = np.clip(terr - far[band], 0, 1)
             rim_glow = np.array([0.010, 0.009, 0.012])
-            edge = gaussian_blur(st["far"], 3.0 * y.shape[0] / 720.0)
+            edge = gaussian_blur(far, 3.0 * height / 720.0)[band]
             terr_col = terr_col + rim_glow[None, None] * (far_only * (1 - edge) * 2.0)[..., None]
             rock = 0.7 + 0.6 * fbm(x * 9.0, y * 30.0, self.seed + 70, 4)
             terr_col = terr_col + (np.array([0.0022, 0.0020, 0.0024])[None, None] * (rock * floor_mask)[..., None])
             del edge
         if p.terrain == "fjord":
-            snow = st["snow"]
-            peaks = st["detail"]["peaks"]
-            ridge = st["detail"]["ridge"]
+            peaks = detail["peaks"]
+            ridge = detail["ridge"]
             depth = np.clip(y - peaks[None, :], 0, None)
             # slope estimate along x: lit faces vs shadowed faces
-            slope = np.gradient(gaussian_blur(peaks[None, :], 4.0 * y.shape[0] / 720.0)[0]) * y.shape[0]
+            slope = np.gradient(gaussian_blur(peaks[None, :], 4.0 * height / 720.0)[0]) * height
             lit = np.clip(0.55 - 0.45 * np.tanh(slope * 0.8), 0.1, 1.0)[None, :]
             gully = fbm(x * 16.0 + y * 9.0, y * 12.0 - x * 5.0, self.seed + 71, 4)
             strata = 0.85 + 0.3 * fbm(x * 6.0, y * 40.0, self.seed + 72, 3)
@@ -695,9 +721,9 @@ class SkyScene:
             snow_l = (0.45 + 0.55 * lit) * (0.7 + 0.6 * gully) * (0.8 + 0.4 * ridge[None, :])
             snow_col = np.array([0.11, 0.15, 0.21])[None, None] * snow_l[..., None]
             snow_col = snow_col + np.array([0.012, 0.050, 0.034])[None, None] * min(p.aurora, 1.5) * snow_l[..., None]
-            snow_soft = gaussian_blur(snow, 0.6)
+            snow_soft = gaussian_blur(snow, 0.6)[band]
             terr_col = rock * (1 - snow_soft[..., None]) + snow_col * snow_soft[..., None]
-        return img * (1 - terr[..., None]) + terr_col * terr[..., None]
+        return terr_col
 
     def render(self, t: float = 0.0, width: int = 1280, height: int = 720, still: bool = False) -> np.ndarray:
         """Render a frame as float sRGB in [0, 1], shape (height, width, 3)."""

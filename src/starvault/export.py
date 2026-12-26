@@ -52,10 +52,14 @@ def _check_size(width: int, height: int) -> None:
         raise ValueError("resolution must be between 16x16 and 7680x4320")
 
 
-def frame_times(duration: float, fps: float) -> list[float]:
+def _frame_count(duration: float, fps: float) -> int:
     if duration <= 0 or fps <= 0 or not math.isfinite(duration * fps):
         raise ValueError("duration and fps must be finite and positive")
-    n = max(1, int(round(duration * fps)))
+    return max(1, int(round(duration * fps)))
+
+
+def frame_times(duration: float, fps: float) -> list[float]:
+    n = _frame_count(duration, fps)
     return [duration * (i / n) for i in range(n)]
 
 
@@ -72,12 +76,13 @@ def iter_frames(
 ) -> Iterator[np.ndarray]:
     """Yield uint8 RGB frames of one seamlessly looping animation."""
     _check_size(width, height)
-    times = frame_times(duration, fps)
+    n = _frame_count(duration, fps)
     scene = SkyScene(preset, seed=seed, loop_seconds=duration, **overrides)
-    for i, t in enumerate(times):
+    for i in range(n):
+        t = duration * (i / n)
         yield to_uint8(scene.render(t, width, height))
         if progress is not None:
-            progress(i + 1, len(times))
+            progress(i + 1, n)
 
 
 def render_still(
@@ -142,11 +147,14 @@ def _encode_gif(seq_dir: Path, out: Path, fps: float, count: int) -> None:
     # Otherwise ffmpeg repeats the penultimate frame delay, losing a tick on some loops.
     delay = _gif_ticks(count, fps) - _gif_ticks(count - 1, fps)
     _require_ffmpeg()
-    vf = ("split[a][b];[a]palettegen=max_colors=256:stats_mode=diff[p];"
-          "[b][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle")
-    cmd = ["ffmpeg", "-v", "error", "-y", "-framerate", f"{fps}", "-i", str(seq_dir / "frame_%05d.png"),
-           "-vf", vf, "-loop", "0", "-final_delay", str(delay), "-f", "gif", str(out)]
-    _encode(cmd)
+    # A split graph buffers source frames until the palette is ready.
+    # Read the staged frames twice instead, keeping the same global palette.
+    source = ["ffmpeg", "-v", "error", "-y", "-framerate", str(fps),
+              "-i", str(seq_dir / "frame_%05d.png")]
+    palette = str(seq_dir / "palette.png")
+    _encode([*source, "-vf", "palettegen=max_colors=256:stats_mode=diff", "-frames:v", "1", palette])
+    _encode([*source, "-i", palette, "-lavfi", "paletteuse=dither=sierra2_4a:diff_mode=rectangle",
+             "-loop", "0", "-final_delay", str(delay), "-f", "gif", str(out)])
 
 
 def render_to_file(

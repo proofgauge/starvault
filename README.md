@@ -101,6 +101,19 @@ render_to_file("trails.mp4", "polar-trails", width=1920, height=1080, duration=8
 
 `starvault studio` starts a local dark-mode web UI (standard-library `http.server`, no extra dependencies) at <http://127.0.0.1:8765/>. Pick a preset, move the star density, aurora intensity, meteor rate, Milky Way, twinkle and exposure sliders, scrub or play the timeline for a live preview, and export PNG, GIF or MP4 at the resolution you choose.
 
+## Reusing a scene
+
+Use one `SkyScene` for frames at the same resolution. The scene keeps one
+set of static layers, including shaded terrain used by water reflections.
+Changing dimensions evicts the previous size. Call `scene.clear_cache()`
+after a run to release those layers immediately. Returning to a previous
+size recomputes the same image for the same seed and time.
+
+`iter_frames` computes times on demand. GIF export reads the staged PNG
+sequence twice for one shared palette. Allow disk space for that sequence.
+Run `python -m pytest -q tests/test_preview_resources.py` to check repeated
+resizes, terrain reuse and frame sampling across the presets.
+
 ## License
 
 MIT © 2026 proofgauge
