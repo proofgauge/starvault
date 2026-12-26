@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import math
+from numbers import Integral
+
 import numpy as np
 from PIL import Image, ImageDraw
 
@@ -59,8 +62,16 @@ def _bilinear_splat(buf: np.ndarray, xs: np.ndarray, ys: np.ndarray, vals: np.nd
         ok = (xi >= 0) & (xi < w) & (yi >= 0) & (yi < h)
         if not ok.any():
             continue
-        v = vals[ok] * (wgt[ok] if vals.ndim == 1 else wgt[ok][:, None])
-        np.add.at(buf, (yi[ok], xi[ok]), v)
+        if buf.ndim == 3 and buf.flags.c_contiguous:
+            # NumPy has a fast one-dimensional scatter loop. Accumulate into
+            # the original array, preserving repeated hits in the same pixel.
+            plane = buf.reshape(-1, buf.shape[2])
+            index = (yi * w + xi)[ok]
+            for channel in range(buf.shape[2]):
+                np.add.at(plane[:, channel], index, (wgt * vals[:, channel])[ok])
+        else:
+            v = vals[ok] * (wgt[ok] if vals.ndim == 1 else wgt[ok][:, None])
+            np.add.at(buf, (yi[ok], xi[ok]), v)
 
 
 def spectral_colors(temp: np.ndarray, saturation: float = 0.85) -> np.ndarray:
@@ -81,7 +92,7 @@ class StarField:
         n = int(16000 * max(density, 0.0))
         v = rng.normal(size=(max(n * 3, 10), 3))
         v /= np.linalg.norm(v, axis=1, keepdims=True)
-        v = v[v[:, 2] > 0.2][: max(int(n * 1.6), 1)]
+        v = v[v[:, 2] > 0.2][:int(n * 1.6)]
         u = rng.random(len(v))
         mag = -1.5 + 9.3 * u ** 0.42
         probs = np.array([s[0] for s in _SPECTRAL])
@@ -121,8 +132,22 @@ class SkyScene:
                  loop_seconds: float = 6.0, **overrides):
         p = get_preset(preset).with_overrides(**overrides)
         self.p = p
-        self.seed = int(p.seed if seed is None else seed)
-        self.loop = float(loop_seconds) if loop_seconds > 0 else 6.0
+        seed = p.seed if seed is None else seed
+        if isinstance(seed, bool) or not isinstance(seed, Integral) or seed < 0:
+            raise ValueError("seed must be a non-negative integer")
+        self.seed = int(seed)
+        if not math.isfinite(loop_seconds) or loop_seconds <= 0:
+            raise ValueError("loop duration must be finite and positive")
+        self.loop = float(loop_seconds)
+        for key in ("star_density", "star_brightness", "aurora", "meteor_rate", "milkyway", "twinkle"):
+            value = getattr(p, key)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{key} must be finite and non-negative")
+        if not 0 < p.trail_exposure_deg <= 360:
+            raise ValueError("trail_exposure_deg must be in (0, 360]")
+        exposure = p.extra.get("exposure", 1.0)
+        if not math.isfinite(exposure) or exposure <= 0:
+            raise ValueError("exposure must be finite and positive")
         self._cache: dict[tuple[int, int], dict] = {}
 
     def _static(self, width: int, height: int) -> dict:
@@ -366,7 +391,13 @@ class SkyScene:
         x, y, aspect = _grid(width, height)
         st: dict = {"x": x, "y": y, "aspect": aspect}
         moon, moon_mask = self._moon(x, y, aspect)
-        st["moon"] = moon
+        # The lunar surface already includes its subpixel coverage. Occlude all
+        # distant sources, including diffuse emission, before adding the Moon.
+        background = self._sky_background(x, y)
+        background += self._nebula(x, y, aspect) if p.mode == "nebula" else self._milkyway(x, y)
+        background *= 1 - moon_mask[..., None]
+        background += moon
+        st["background"] = background
         st["moon_mask"] = moon_mask
         terr, snow, far, detail = self._terrain_mask(width, height, x, y, aspect)
         st["terrain"], st["snow"], st["far"], st["detail"] = terr, snow, far, detail
@@ -431,37 +462,47 @@ class SkyScene:
         return buf
 
     def _trail_layer(self, st: dict, t: float, width: int, height: int) -> np.ndarray:
+        """Integrate a trailing exposure in a pole-centred projection.
+
+        One animation cycle represents one sidereal rotation. In raster
+        coordinates y increases downward, so the northern sky moves toward
+        decreasing angles. The pole itself emits no light.
+        """
         p = self.p
         sf: StarField = st["stars"]
         px, py = sf.project(width, height)
         cx, cy = p.polaris[0] * width, p.polaris[1] * height
         r = np.hypot(px - cx, py - cy)
-        a0 = np.arctan2(py - cy, px - cx)
-        exposure = np.deg2rad(p.trail_exposure_deg)
         phase = (t / self.loop) % 1.0
+        end = np.arctan2(py - cy, px - cx) - 2 * np.pi * phase
+        exposure = np.deg2rad(p.trail_exposure_deg)
         flux = 10 ** (-0.4 * (sf.mag - 1.0)) * 0.22 * p.star_brightness
         cols = spectral_colors(sf.temp, 1.0)
-        idx = np.where(r < max(width, height) * 1.2)[0]
+        radius = np.hypot(max(cx, width - cx), max(cy, height - cy))
+        idx = np.where(r <= radius + 1)[0]
         buf = np.zeros((height, width, 3))
-        if len(idx) == 0:
+        if len(idx) == 0 or p.star_brightness == 0:
             return buf
-        rmax = float(r[idx].max())
-        steps = int(np.clip(exposure * rmax / 0.7, 24, 1400))
-        norm = 2.3 / np.sqrt(steps)
-        for k in range(steps):
-            fr = k / steps
-            ang = a0[idx] + exposure * fr
-            sx = cx + r[idx] * np.cos(ang)
-            sy = cy + r[idx] * np.sin(ang)
-            shimmer = 1.0 + 0.08 * np.sin(2 * np.pi * (sf.rate[idx] * phase + sf.phase[idx] + 3 * fr))
-            wgt = (0.85 + 0.15 * np.sin(np.pi * fr)) * shimmer * norm
-            _bilinear_splat(buf, sx - 0.5, sy - 0.5, (flux[idx] * wgt)[:, None] * cols[idx])
+        r, end = r[idx], end[idx]
+        # Short inner arcs need fewer samples. Average each star's flux over
+        # its own exposure, with a display gain proportional to pixel scale.
+        steps = np.maximum(1, np.ceil(exposure * r / 0.7).astype(int))
+        gain = 85.0 * (height / 720.0)
+        colours = flux[idx, None] * cols[idx] * (gain / steps[:, None])
+        # Bound working memory while vectorising subpixel midpoint samples.
+        block = max(1, 131072 // int(steps.max()))
+        for start in range(0, len(r), block):
+            counts = steps[start:start + block]
+            group = np.repeat(np.arange(len(counts)), counts)
+            star = start + group
+            offset = np.cumsum(counts) - counts
+            frac = (np.arange(len(star)) - offset[group] + 0.5) / steps[star]
+            ang = end[star] + exposure * frac
+            sx = cx + r[star] * np.cos(ang)
+            sy = cy + r[star] * np.sin(ang)
+            _bilinear_splat(buf, sx - 0.5, sy - 0.5, colours[star])
         scale = height / 720.0
-        img = gaussian_blur(buf, 0.6 * scale) + gaussian_blur(buf, 2.0 * scale) * 0.35
-        pol = np.zeros((height, width, 3))
-        _bilinear_splat(pol, np.array([cx - 0.5]), np.array([cy - 0.5]), np.array([[1.2, 1.15, 1.0]]))
-        img += gaussian_blur(pol, 0.9 * scale) * 1.5 + gaussian_blur(pol, 4.0 * scale) * 0.8
-        return img
+        return gaussian_blur(buf, 0.6 * scale) + gaussian_blur(buf, 2.0 * scale) * 0.35
 
     # ------------------------------------------------------------------ aurora
     def _aurora(self, st: dict, t: float) -> np.ndarray:
@@ -604,14 +645,13 @@ class SkyScene:
         return img * (1 - m) + water * m
 
     def render_linear(self, t: float, width: int, height: int, still: bool = False) -> np.ndarray:
+        if not math.isfinite(t):
+            raise ValueError("time must be finite")
         p = self.p
         st = self._static(width, height)
-        x, y = st["x"], st["y"]
-        base = self._sky_background(x, y)
-        base = base + (self._nebula(x, y, st["aspect"]) if p.mode == "nebula" else self._milkyway(x, y))
         stars = self._trail_layer(st, t, width, height) if p.mode == "trails" else self._star_layer(st, t, width, height)
         stars = stars * (1 - st["moon_mask"][..., None])
-        img = base + stars + st["moon"] + self._aurora(st, t)
+        img = st["background"] + stars + self._aurora(st, t)
         img = img + self._meteors(st, t, width, height, still)
         terr = st["terrain"]
         if terr.any() and not p.water:
@@ -658,8 +698,6 @@ class SkyScene:
             snow_soft = gaussian_blur(snow, 0.6)
             terr_col = rock * (1 - snow_soft[..., None]) + snow_col * snow_soft[..., None]
         return img * (1 - terr[..., None]) + terr_col * terr[..., None]
-
-        return img
 
     def render(self, t: float = 0.0, width: int = 1280, height: int = 720, still: bool = False) -> np.ndarray:
         """Render a frame as float sRGB in [0, 1], shape (height, width, 3)."""

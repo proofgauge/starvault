@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from starvault.export import _encode_gif
+from starvault.export import _encode_gif, _staged_output
 from starvault.presets import PRESET_NAMES, PRESETS
 from starvault.render import SkyScene, to_uint8
 
@@ -122,7 +122,8 @@ def build_proof_sheet(
     d.text((pad, height - footer_h + 4 * s), foot, font=font(round(14 * s)), fill=MUTED)
     out = Path(output)
     out.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(out, optimize=True)
+    with _staged_output(out) as staged:
+        canvas.save(staged, optimize=True)
     return out
 
 
@@ -160,5 +161,6 @@ def build_demo_gif(
         seq = Path(tmp)
         for i, f in enumerate(frames):
             Image.fromarray(np.clip(f + 0.5, 0, 255).astype(np.uint8)).save(seq / f"frame_{i:05d}.png", compress_level=1)
-        _encode_gif(seq, out, fps)
+        with _staged_output(out) as staged:
+            _encode_gif(seq, staged, fps, len(frames))
     return out

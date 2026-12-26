@@ -2,7 +2,18 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field, replace
+
+# Approximate mean sidereal day in SI seconds (23 h 56 min 4.0905 s).
+SIDEREAL_DAY_SECONDS = 86164.0905
+
+
+def trail_angle_degrees(hours: float) -> float:
+    """Convert elapsed hours to the rotation of the sky in a fixed polar view."""
+    if not math.isfinite(hours) or not 0 < hours <= SIDEREAL_DAY_SECONDS / 3600:
+        raise ValueError("trail hours must be positive and at most one sidereal day")
+    return 360.0 * (hours * 3600 / SIDEREAL_DAY_SECONDS)
 
 
 @dataclass(frozen=True)
@@ -48,7 +59,7 @@ class SkyPreset:
     water_y: float = 0.74
     # trails
     trail_exposure_deg: float = 95.0
-    polaris: tuple[float, float] = (0.50, 0.40)
+    polaris: tuple[float, float] = (0.50, 0.40)  # legacy name for the projected celestial pole
     # nebula
     nebula: float = 0.0
     still_time: float = 1.2
@@ -118,7 +129,7 @@ PRESETS: dict[str, SkyPreset] = {
     "polar-trails": SkyPreset(
         name="polar-trails",
         title="Polar Star Trails",
-        description="Long-exposure concentric star trails rotating around Polaris over alpine pines",
+        description="Long-exposure arcs rotating around the north celestial pole over alpine pines",
         seed=31,
         mode="trails",
         trail_exposure_deg=110.0,

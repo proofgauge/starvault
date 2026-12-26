@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import math
 import shutil
 import subprocess
 import tempfile
 import time as _time
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
-from starvault.presets import SkyPreset
+from starvault.presets import SIDEREAL_DAY_SECONDS, SkyPreset, get_preset
 from starvault.render import SkyScene, to_uint8
 
 FORMATS = ("png", "gif", "mp4")
@@ -28,9 +30,11 @@ def _require_ffmpeg() -> None:
 
 
 def infer_format(output: str | Path, fmt: str | None = None) -> str:
-    if fmt:
+    if fmt is not None:
         if fmt not in FORMATS:
             raise ValueError(f"unknown format {fmt!r}; choose from {', '.join(FORMATS)}")
+        if Path(output).suffix.lower() in (".png", ".gif", ".mp4", ".m4v", ".mov") and infer_format(output) != fmt:
+            raise ValueError(f"format {fmt} conflicts with {Path(output).suffix}")
         return fmt
     ext = Path(output).suffix.lower()
     if ext == ".png":
@@ -43,15 +47,16 @@ def infer_format(output: str | Path, fmt: str | None = None) -> str:
 
 
 def _check_size(width: int, height: int) -> None:
-    if width < 16 or height < 16 or width > 7680 or height > 4320:
+    if not (isinstance(width, int) and isinstance(height, int)
+            and 16 <= width <= 7680 and 16 <= height <= 4320):
         raise ValueError("resolution must be between 16x16 and 7680x4320")
 
 
 def frame_times(duration: float, fps: float) -> list[float]:
-    if duration <= 0 or fps <= 0:
-        raise ValueError("duration and fps must be positive")
+    if duration <= 0 or fps <= 0 or not math.isfinite(duration * fps):
+        raise ValueError("duration and fps must be finite and positive")
     n = max(1, int(round(duration * fps)))
-    return [i / fps for i in range(n)]
+    return [duration * (i / n) for i in range(n)]
 
 
 def iter_frames(
@@ -80,14 +85,39 @@ def render_still(
     *,
     width: int = 1280,
     height: int = 720,
-    time: float = 0.0,
+    time: float | None = None,
     seed: int | None = None,
     loop_seconds: float = 6.0,
     **overrides,
 ) -> np.ndarray:
     _check_size(width, height)
     scene = SkyScene(preset, seed=seed, loop_seconds=loop_seconds, **overrides)
-    return to_uint8(scene.render(time, width, height, still=True))
+    t = scene.p.still_time if time is None else time
+    return to_uint8(scene.render(t, width, height, still=True))
+
+
+@contextmanager
+def _staged_output(out: Path) -> Iterator[Path]:
+    """Publish only after all rendering and encoding have succeeded."""
+    if out.is_symlink() or (out.exists() and not out.is_file()):
+        raise ValueError(f"output must be a regular file: {out}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".starvault-", dir=out.parent) as tmp:
+        staged = Path(tmp) / ("output" + out.suffix)
+        yield staged
+        if not staged.is_file() or staged.stat().st_size == 0:
+            raise RuntimeError("the encoder produced no output")
+        if out.is_file():
+            shutil.copymode(out, staged)
+        staged.replace(out)
+
+
+def _encode(cmd: list[str]) -> None:
+    try:
+        subprocess.run(cmd, check=True, capture_output=True)
+    except subprocess.CalledProcessError as exc:
+        message = (exc.stderr or b"").decode(errors="replace").strip()
+        raise RuntimeError(f"ffmpeg failed (exit {exc.returncode}): {message}") from exc
 
 
 def _encode_mp4(seq_dir: Path, out: Path, fps: float) -> None:
@@ -95,18 +125,28 @@ def _encode_mp4(seq_dir: Path, out: Path, fps: float) -> None:
     cmd = [
         "ffmpeg", "-v", "error", "-y", "-framerate", f"{fps}", "-i", str(seq_dir / "frame_%05d.png"),
         "-c:v", "libx264", "-preset", "slow", "-crf", "16", "-pix_fmt", "yuv420p",
-        "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-movflags", "+faststart", str(out),
+        "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-movflags", "+faststart",
+        "-f", "mov" if out.suffix.lower() == ".mov" else "mp4", str(out),
     ]
-    subprocess.run(cmd, check=True, capture_output=True)
+    _encode(cmd)
 
 
-def _encode_gif(seq_dir: Path, out: Path, fps: float) -> None:
+def _gif_ticks(count: int, fps: float) -> int:
+    """Round cumulative frame boundaries on the GIF centisecond clock."""
+    if not 1 <= fps <= 100:
+        raise ValueError("GIF frame rates must be between 1 and 100 fps")
+    return math.floor(100 * count / fps + 0.5)
+
+
+def _encode_gif(seq_dir: Path, out: Path, fps: float, count: int) -> None:
+    # Otherwise ffmpeg repeats the penultimate frame delay, losing a tick on some loops.
+    delay = _gif_ticks(count, fps) - _gif_ticks(count - 1, fps)
     _require_ffmpeg()
     vf = ("split[a][b];[a]palettegen=max_colors=256:stats_mode=diff[p];"
           "[b][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle")
     cmd = ["ffmpeg", "-v", "error", "-y", "-framerate", f"{fps}", "-i", str(seq_dir / "frame_%05d.png"),
-           "-vf", vf, "-loop", "0", str(out)]
-    subprocess.run(cmd, check=True, capture_output=True)
+           "-vf", vf, "-loop", "0", "-final_delay", str(delay), "-f", "gif", str(out)]
+    _encode(cmd)
 
 
 def render_to_file(
@@ -118,7 +158,7 @@ def render_to_file(
     height: int = 720,
     duration: float = 6.0,
     fps: float = 24.0,
-    time: float = 0.0,
+    time: float | None = None,
     seed: int | None = None,
     progress: Callable[[int, int], None] | None = None,
     **overrides,
@@ -126,34 +166,59 @@ def render_to_file(
     """Render a still or animation to ``output`` and return a small report dict."""
     out = Path(output)
     kind = infer_format(out, fmt)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    started = _time.perf_counter()
+    _check_size(width, height)
+    if not (duration > 0 and fps > 0 and math.isfinite(duration * fps)):
+        raise ValueError("duration and fps must be finite and positive")
+    if time is not None and not math.isfinite(time):
+        raise ValueError("time must be finite")
+    p = get_preset(preset).with_overrides(**overrides)
+    t = p.still_time if time is None else time
+    w, h = width, height
+    frames = max(1, round(duration * fps))
     if kind == "png":
-        img = render_still(preset, width=width, height=height, time=time, seed=seed,
-                           loop_seconds=duration, **overrides)
-        Image.fromarray(img).save(out, optimize=True)
-        frames = 1
+        frames, seconds = 1, 0.0
     else:
         _require_ffmpeg()
-        frames = 0
-        with tempfile.TemporaryDirectory(prefix="starvault-") as tmp:
-            seq = Path(tmp)
-            for i, frame in enumerate(iter_frames(preset, width=width, height=height, duration=duration,
-                                                  fps=fps, seed=seed, progress=progress, **overrides)):
-                Image.fromarray(frame).save(seq / f"frame_{i:05d}.png", compress_level=1)
-                frames += 1
-            if kind == "mp4":
-                _encode_mp4(seq, out, fps)
-            else:
-                _encode_gif(seq, out, fps)
-    name = preset if isinstance(preset, str) else preset.name
-    return {
-        "preset": name,
+        if kind == "gif":
+            seconds = _gif_ticks(frames, fps) / 100
+        else:
+            w, h = width + width % 2, height + height % 2
+            seconds = frames / fps
+
+    started = _time.perf_counter()
+    with _staged_output(out) as staged:
+        if kind == "png":
+            img = render_still(p, width=width, height=height, time=t, seed=seed, loop_seconds=duration)
+            Image.fromarray(img).save(staged, format="PNG", optimize=True)
+        else:
+            with tempfile.TemporaryDirectory(prefix="starvault-") as tmp:
+                seq = Path(tmp)
+                for i, frame in enumerate(iter_frames(p, width=width, height=height, duration=duration,
+                                                      fps=fps, seed=seed, progress=progress)):
+                    Image.fromarray(frame).save(seq / f"frame_{i:05d}.png", compress_level=1)
+                if kind == "mp4":
+                    _encode_mp4(seq, staged, fps)
+                else:
+                    _encode_gif(seq, staged, fps, frames)
+    report = {
+        "preset": p.name,
+        "seed": int(p.seed if seed is None else seed),
         "output": str(out),
         "format": kind,
         "frames": frames,
-        "resolution": f"{width}x{height}",
+        "resolution": f"{w}x{h}",
+        "requested_resolution": f"{width}x{height}",
         "fps": fps,
-        "duration": duration if kind != "png" else 0.0,
+        "duration": seconds,
+        "requested_duration": duration,
+        "time": t if kind == "png" else 0.0,
         "seconds": round(_time.perf_counter() - started, 3),
     }
+    if p.mode == "trails":
+        report.update(
+            trail_exposure_deg=p.trail_exposure_deg,
+            trail_hours=p.trail_exposure_deg / 360 * SIDEREAL_DAY_SECONDS / 3600,
+            sidereal_day_seconds=SIDEREAL_DAY_SECONDS,
+            pole_xy=p.polaris,
+        )
+    return report

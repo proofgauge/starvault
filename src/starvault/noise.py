@@ -8,7 +8,7 @@ import numpy as np
 def hash01(ix: np.ndarray, iy: np.ndarray, seed: int) -> np.ndarray:
     """Deterministic 32-bit integer hash mapped to [0, 1)."""
     h = (ix.astype(np.int64) * 374761393 + iy.astype(np.int64) * 668265263
-         + int(seed) * 1442695041) & 0xFFFFFFFF
+         + (int(seed) & 0xFFFFFFFF) * 1442695041) & 0xFFFFFFFF
     h = ((h ^ (h >> 13)) * 1274126177) & 0xFFFFFFFF
     h = h ^ (h >> 16)
     h = ((h ^ (h >> 13)) * 1103515245) & 0xFFFFFFFF
