@@ -46,10 +46,10 @@ def infer_format(output: str | Path, fmt: str | None = None) -> str:
     raise ValueError(f"cannot infer format from {output!r}; pass --format png|gif|mp4")
 
 
-def _check_size(width: int, height: int) -> None:
+def _check_size(width: int, height: int, *, minimum: int = 16) -> None:
     if not (isinstance(width, int) and isinstance(height, int)
-            and 16 <= width <= 7680 and 16 <= height <= 4320):
-        raise ValueError("resolution must be between 16x16 and 7680x4320")
+            and minimum <= width <= 7680 and minimum <= height <= 4320):
+        raise ValueError(f"resolution must be between {minimum}x{minimum} and 7680x4320")
 
 
 def _frame_count(duration: float, fps: float) -> int:
@@ -58,9 +58,19 @@ def _frame_count(duration: float, fps: float) -> int:
     return max(1, int(round(duration * fps)))
 
 
-def frame_times(duration: float, fps: float) -> list[float]:
-    n = _frame_count(duration, fps)
-    return [duration * (i / n) for i in range(n)]
+def _sample_times(duration: float, count: int, start_time: float) -> Iterator[float]:
+    if not math.isfinite(start_time):
+        raise ValueError("start_time must be finite")
+    start = start_time % duration
+    remaining = duration - start
+    for index in range(count):
+        elapsed = duration * (index / count)
+        yield start + elapsed if elapsed < remaining else elapsed - remaining
+
+
+def frame_times(duration: float, fps: float, *, start_time: float = 0.0) -> list[float]:
+    """Return one loop of scene times, starting at the selected point in seconds."""
+    return list(_sample_times(duration, _frame_count(duration, fps), start_time))
 
 
 def iter_frames(
@@ -70,6 +80,7 @@ def iter_frames(
     height: int = 720,
     duration: float = 6.0,
     fps: float = 24.0,
+    start_time: float = 0.0,
     seed: int | None = None,
     progress: Callable[[int, int], None] | None = None,
     **overrides,
@@ -78,8 +89,7 @@ def iter_frames(
     _check_size(width, height)
     n = _frame_count(duration, fps)
     scene = SkyScene(preset, seed=seed, loop_seconds=duration, **overrides)
-    for i in range(n):
-        t = duration * (i / n)
+    for i, t in enumerate(_sample_times(duration, n, start_time)):
         yield to_uint8(scene.render(t, width, height))
         if progress is not None:
             progress(i + 1, n)
@@ -101,17 +111,26 @@ def render_still(
     return to_uint8(scene.render(t, width, height, still=True))
 
 
+def _check_output(out: Path) -> None:
+    # A missing parent makes is_symlink() false for new/../link.png. Resolve
+    # just the parent to check the actual entry without following that link.
+    target = out.parent.resolve() / out.name
+    if target.is_symlink() or (target.exists() and not target.is_file()):
+        raise ValueError(f"output must be a regular file: {out}")
+
+
 @contextmanager
 def _staged_output(out: Path) -> Iterator[Path]:
     """Publish only after all rendering and encoding have succeeded."""
-    if out.is_symlink() or (out.exists() and not out.is_file()):
-        raise ValueError(f"output must be a regular file: {out}")
+    _check_output(out)
     out.parent.mkdir(parents=True, exist_ok=True)
+    _check_output(out)
     with tempfile.TemporaryDirectory(prefix=".starvault-", dir=out.parent) as tmp:
         staged = Path(tmp) / ("output" + out.suffix)
         yield staged
         if not staged.is_file() or staged.stat().st_size == 0:
             raise RuntimeError("the encoder produced no output")
+        _check_output(out)
         if out.is_file():
             shutil.copymode(out, staged)
         staged.replace(out)
@@ -175,17 +194,16 @@ def render_to_file(
     out = Path(output)
     kind = infer_format(out, fmt)
     _check_size(width, height)
-    if not (duration > 0 and fps > 0 and math.isfinite(duration * fps)):
-        raise ValueError("duration and fps must be finite and positive")
+    frames = _frame_count(duration, fps)
     if time is not None and not math.isfinite(time):
         raise ValueError("time must be finite")
     p = get_preset(preset).with_overrides(**overrides)
-    t = p.still_time if time is None else time
     w, h = width, height
-    frames = max(1, round(duration * fps))
     if kind == "png":
+        t = p.still_time if time is None else time
         frames, seconds = 1, 0.0
     else:
+        t = 0.0 if time is None else time % duration
         _require_ffmpeg()
         if kind == "gif":
             seconds = _gif_ticks(frames, fps) / 100
@@ -202,7 +220,7 @@ def render_to_file(
             with tempfile.TemporaryDirectory(prefix="starvault-") as tmp:
                 seq = Path(tmp)
                 for i, frame in enumerate(iter_frames(p, width=width, height=height, duration=duration,
-                                                      fps=fps, seed=seed, progress=progress)):
+                                                      fps=fps, start_time=t, seed=seed, progress=progress)):
                     Image.fromarray(frame).save(seq / f"frame_{i:05d}.png", compress_level=1)
                 if kind == "mp4":
                     _encode_mp4(seq, staged, fps)
@@ -219,7 +237,7 @@ def render_to_file(
         "fps": fps,
         "duration": seconds,
         "requested_duration": duration,
-        "time": t if kind == "png" else 0.0,
+        "time": t,
         "seconds": round(_time.perf_counter() - started, 3),
     }
     if p.mode == "trails":

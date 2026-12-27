@@ -208,14 +208,21 @@ $("reset").onclick = () => selectPreset(preset);
 $("play").onclick = () => {
   playing = !playing;
   $("play").textContent = playing ? "❚❚ Pause" : "▶ Play";
-  if (timer) clearInterval(timer);
-  if (playing) timer = setInterval(() => {
-    const d = parseFloat($("dur").value) || 6;
-    let t = parseFloat($("time").value) + d / 48;
-    if (t >= d) t -= d;
-    $("time").value = t.toFixed(2);
-    refresh();
-  }, 120);
+  if (timer !== null) clearInterval(timer);
+  timer = null;
+  if (playing) {
+    // The timer limits preview requests. Advance by elapsed seconds even
+    // when the previous frame took longer than one refresh interval.
+    let last = performance.now();
+    timer = setInterval(() => {
+      const now = performance.now(), elapsed = (now - last) / 1000;
+      last = now;
+      const d = parseFloat($("dur").value);
+      if (!(d > 0)) return;
+      $("time").value = String((parseFloat($("time").value) + elapsed) % d);
+      refresh();
+    }, 120);
+  }
 };
 
 $("export").onclick = async () => {
@@ -287,7 +294,9 @@ def parse_request(q: dict) -> tuple[str, dict, dict]:
         ov["twinkle"] = base.twinkle * max(0.0, min(twinkle, 4.0))
     exposure = _float(q, "exposure")
     if exposure is not None:
-        ov["extra"] = {**base.extra, "exposure": max(0.05, min(exposure, 4.0))}
+        if not 0 < exposure <= 4:
+            raise ValueError("exposure must be positive and at most 4")
+        ov["extra"] = {**base.extra, "exposure": exposure}
     seed = _one(q, "seed", "")
     duration = _float(q, "duration")
     fps = _float(q, "fps")

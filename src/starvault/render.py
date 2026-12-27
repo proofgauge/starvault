@@ -405,7 +405,10 @@ class SkyScene:
         # The lunar surface already includes its subpixel coverage. Occlude all
         # distant sources, including diffuse emission, before adding the Moon.
         background = self._sky_background(x, y)
-        background += self._nebula(x, y, aspect) if p.mode == "nebula" else self._milkyway(x, y)
+        if p.mode == "nebula":
+            background += self._nebula(x, y, aspect)
+        if p.milkyway > 0:
+            background += self._milkyway(x, y)
         background *= 1 - moon_mask[..., None]
         background += moon
         st["background"] = background

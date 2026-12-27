@@ -8,8 +8,16 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from starvault.export import _encode_gif, _staged_output
-from starvault.presets import PRESET_NAMES, PRESETS
+from starvault.export import (
+    _check_output,
+    _check_size,
+    _encode_gif,
+    _frame_count,
+    _gif_ticks,
+    _require_ffmpeg,
+    _staged_output,
+)
+from starvault.presets import PRESET_NAMES, PRESETS, get_preset
 from starvault.render import SkyScene, to_uint8
 
 BG = (5, 7, 14)
@@ -77,6 +85,10 @@ def build_proof_sheet(
     """Render every preset at ``time`` and lay them out as a labelled grid."""
     if cell_width < 160:
         raise ValueError("cell_width must be at least 160")
+    out = Path(output)
+    _check_output(out)
+    if Image.registered_extensions().get(out.suffix.lower()) not in Image.SAVE:
+        raise ValueError("proof sheet requires a writable image extension such as .png")
     cw = cell_width
     ch = round(cw * 9 / 16)
     cols = max(1, columns)
@@ -120,8 +132,6 @@ def build_proof_sheet(
 
     foot = "proofgauge / starvault   ·   CPU-only procedural renderer   ·   MIT"
     d.text((pad, height - footer_h + 4 * s), foot, font=font(round(14 * s)), fill=MUTED)
-    out = Path(output)
-    out.parent.mkdir(parents=True, exist_ok=True)
     with _staged_output(out) as staged:
         canvas.save(staged, optimize=True)
     return out
@@ -137,30 +147,40 @@ def build_demo_gif(
     seed: int | None = None,
 ) -> Path:
     """Animated montage: each preset plays a short loop, cross-faded into the next."""
-    names = list(presets or PRESET_NAMES)
-    height = round(width * 9 / 16)
-    n = max(2, int(round(seconds_per_preset * fps)))
-    fade = max(1, int(round(0.5 * fps)))
-    clips: list[list[np.ndarray]] = []
-    for name in names:
-        scene = SkyScene(name, seed=seed, loop_seconds=seconds_per_preset)
-        clips.append([to_uint8(scene.render(i / fps, width, height)).astype(np.float32) for i in range(n)])
-    frames: list[np.ndarray] = []
-    k = len(clips)
-    for ci, clip in enumerate(clips):
-        nxt = clips[(ci + 1) % k]
-        for i in range(n):
-            f = clip[i]
-            if i >= n - fade:
-                a = (i - (n - fade) + 1) / (fade + 1)
-                f = f * (1 - a) + nxt[i - (n - fade)] * a
-            frames.append(f)
     out = Path(output)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="starvault-demo-") as tmp:
+    if out.suffix and out.suffix.lower() != ".gif":
+        raise ValueError("demo output requires a GIF filename")
+    _check_output(out)
+    height = round(width * 9 / 16)
+    _check_size(width, height, minimum=2)
+    _gif_ticks(1, fps)
+    n = max(2, _frame_count(seconds_per_preset, fps))
+    names = list(PRESET_NAMES if presets is None else presets)
+    if not names:
+        raise ValueError("demo requires at least one preset")
+    for name in names:
+        get_preset(name)
+    _require_ffmpeg()
+    fade = min(n - 1, max(1, round(0.5 * fps))) if len(names) > 1 else 0
+    # Keep only the two adjacent scenes. Each frame goes directly to disk
+    # instead of accumulating a full montage of float arrays in memory.
+    with _staged_output(out) as staged, tempfile.TemporaryDirectory(prefix="starvault-demo-") as tmp:
         seq = Path(tmp)
-        for i, f in enumerate(frames):
-            Image.fromarray(np.clip(f + 0.5, 0, 255).astype(np.uint8)).save(seq / f"frame_{i:05d}.png", compress_level=1)
-        with _staged_output(out) as staged:
-            _encode_gif(seq, staged, fps, len(frames))
+        scene = SkyScene(names[0], seed=seed, loop_seconds=seconds_per_preset)
+        for clip, following in enumerate([*names[1:], names[0]]):
+            nxt = SkyScene(following, seed=seed, loop_seconds=seconds_per_preset) if fade else scene
+            for i in range(n):
+                t = seconds_per_preset * (i / n)
+                frame = to_uint8(scene.render(t, width, height))
+                if i >= n - fade:
+                    # Fade into the end of the incoming loop so its next
+                    # sample is at zero, without replaying its first frames.
+                    other = to_uint8(nxt.render(t, width, height))
+                    a = (i - (n - fade) + 1) / (fade + 1)
+                    blend = frame.astype(np.float32) * (1 - a) + other.astype(np.float32) * a
+                    frame = (blend + 0.5).astype(np.uint8)
+                index = clip * n + i
+                Image.fromarray(frame).save(seq / f"frame_{index:05d}.png", compress_level=1)
+            scene = nxt
+        _encode_gif(seq, staged, fps, n * len(names))
     return out

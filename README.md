@@ -60,7 +60,15 @@ starvault studio [--host 127.0.0.1] [--port 8765] [--open]
 starvault list
 ```
 
-Multipliers are relative to the preset (1 = preset value). `--aurora-intensity` and `--meteor-rate` also work on presets without aurora or meteors, so you can add them anywhere. Explicit output formats must match recognised extensions. A successful render replaces its destination. Encoding happens in a temporary file beside the destination so an interrupted encoder leaves the previous file intact.
+Multipliers are relative to the preset. `--aurora-intensity` and `--meteor-rate`
+also add these effects to presets that lack them. `--milkyway 1` can add the
+galactic band to `nebula-deep`. Exposure must be positive. A multiplier of
+`0.01` applies one percent of the usual exposure.
+
+Explicit formats must match recognised extensions. With no `-o`, `-f gif`
+writes `sky.gif` and `-f mp4` writes `sky.mp4`. The default still is `sky.png`.
+Use a regular file as the destination. `render`, `sheet` and `demo` reject
+output symlinks and only replace the previous file after a successful export.
 
 ## Interpreting a render
 
@@ -68,10 +76,42 @@ These are procedural illustrations. Positions, stellar temperatures, distances a
 
 - **Polar geometry** uses a fixed view of the north celestial pole. The legacy Python field `polaris` is the normalised pole position measured from the upper left. Polaris itself lies off the pole. One loop represents one counterclockwise sidereal rotation. `--trail-hours` sets the preceding exposure in elapsed hours, up to one mean sidereal day. One hour spans approximately 15.04107° using 86,164.0905 seconds per rotation. The preset defaults to 110°. For Python, use `trail_exposure_deg=trail_angle_degrees(2)` after importing `trail_angle_degrees` from `starvault`. Display brightness is illustrative.
 - **Lunar coverage** blocks both stars and diffuse sky behind the opaque disk. Zero star density removes the catalogue, including in trail mode.
-- **Time** uses the preset still time for PNG when omitted. A still can show a composite of several meteors. Animation samples actual events at equal phases `i/N`, starting at zero, with `N = max(1, round(duration * fps))`. The endpoint belongs to the next loop. GIF delays use whole centiseconds. Some players stretch very short delays.
+- **Time** is measured in scene seconds. Without `--time`, PNG uses the preset still time and animation starts at zero. A still can show a composite of several meteors. Animations show the actual scheduled events, sampled at equal phases `i/N` with `N = max(1, round(duration * fps))`. The endpoint belongs to the next loop. GIF delays use whole centiseconds. Some players stretch very short delays.
 - **Output** in `--json` includes seed, requested and encoded size, requested loop duration and playback duration. H.264 pads odd dimensions on the right or bottom by one pixel for YUV 4:2:0. A still has zero playback duration. Studio previews follow the selected aspect ratio. Studio GIFs fit within 960 pixels on the longer side. Use the CLI for larger GIFs.
 
+### Start at a selected moment
+
+```sh
+starvault render -p milky-way-desert --resolution 32x18 --time 0.25 --duration 0.5 --fps 4 -o shifted.gif --json
+```
+
+This two-frame loop shows the scene at 0.25 s and then 0 s. `--time` selects
+the first frame and wraps within the requested duration, so `--time -0.25`
+produces the same sequence here. The report includes the starting scene
+`time` and the encoded `duration`. In Python, pass `time` to `render_to_file`
+or `start_time` to `iter_frames` and `frame_times`.
+
+Studio uses elapsed seconds when you press Play. The preview may skip frames
+while the renderer is busy. For a GIF or MP4, select the format first, pause
+and scrub to the desired starting time before exporting. The encoded colours
+can differ slightly from the preview because of compression or a GIF palette.
+
+### Build a montage
+
+`starvault demo -o montage.gif --width 480 --fps 12` plays the six scenes
+in sequence. The accepted range is 1 to 100 fps. With the default three
+seconds per scene, this example contains 216 frames and lasts 18 seconds.
+Adjacent scenes crossfade at the same point in their loops so motion
+continues through each cut. `build_demo_gif` uses a minimum of two frames
+per scene, even for very short segments. It keeps adjacent scenes in memory
+and stages the frame sequence on disk for palette generation.
+
 ## Reproduce the checks
+
+Run `python -m pytest -W error tests/test_timeline_demo.py` to check the
+preview, start times, output handling and short transitions. The synthetic
+clock test uses Node.js. The GIF playback test uses FFmpeg. These two checks
+skip when their respective tools are absent.
 
 ```bash
 python -m pip install -e '.[dev]'
