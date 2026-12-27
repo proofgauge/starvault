@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import tempfile
 import threading
 import webbrowser
@@ -14,8 +15,9 @@ from urllib.parse import parse_qs, urlparse
 
 from PIL import Image
 
-from starvault.export import render_still, render_to_file
+from starvault.export import _check_size, render_to_file
 from starvault.presets import PRESET_NAMES, PRESETS
+from starvault.render import SkyScene, to_uint8
 
 PREVIEW_W, PREVIEW_H = 960, 540
 
@@ -73,6 +75,16 @@ _STUDIO_HTML = r"""<!doctype html>
   .desc { margin:14px 4px 0; color:var(--muted); font-size:13px; }
   .status { margin-top:8px; font-size:12px; color:var(--accent2); min-height:16px; }
   @media (max-width: 980px) { main { grid-template-columns: 1fr; } .export { grid-template-columns: 1fr 1fr; } }
+
+:root { color-scheme: dark; }
+input:focus-visible, select:focus-visible, textarea:focus-visible,
+button:focus-visible, a:focus-visible {
+  outline: 3px solid #88dbff;
+  outline-offset: 2px;
+}
+@media (forced-colors: active) {
+  :focus-visible { outline-color: Highlight; }
+}
 </style>
 </head>
 <body>
@@ -84,16 +96,16 @@ _STUDIO_HTML = r"""<!doctype html>
   <aside class="panel">
     <h2>Presets</h2>
     <div class="plist" id="presets"></div>
-    <h2>Sky Waves &amp; lightamp; light</h2>
-    <div class="control"><label>Star density <strong id="v_stars">1.00×</strong></label><input type="range" id="stars" min="0" max="3" step="0.05" value="1"></div>
-    <div class="control"><label>Aurora intensity <strong id="v_aurora">1.00×</strong></label><input type="range" id="aurora" min="0" max="2.5" step="0.05" value="1"></div>
-    <div class="control"><label>Meteor rate <strong id="v_meteors">1.00×</strong></label><input type="range" id="meteors" min="0" max="3" step="0.05" value="1"></div>
-    <div class="control"><label>Milky Way <strong id="v_milkyway">1.00×</strong></label><input type="range" id="milkyway" min="0" max="2.5" step="0.05" value="1"></div>
-    <div class="control"><label>Twinkle <strong id="v_twinkle">1.00×</strong></label><input type="range" id="twinkle" min="0" max="3" step="0.05" value="1"></div>
-    <div class="control"><label>Exposure <strong id="v_exposure">1.00×</strong></label><input type="range" id="exposure" min="0.3" max="2.5" step="0.05" value="1"></div>
+    <h2>Sky &amp; light</h2>
+    <div class="control"><label for="stars">Star density <strong id="v_stars">1.00×</strong></label><input type="range" id="stars" min="0" max="3" step="0.05" value="1"></div>
+    <div class="control"><label for="aurora">Aurora intensity <strong id="v_aurora">1.00×</strong></label><input type="range" id="aurora" min="0" max="2.5" step="0.05" value="1"></div>
+    <div class="control"><label for="meteors">Meteor rate <strong id="v_meteors">1.00×</strong></label><input type="range" id="meteors" min="0" max="3" step="0.05" value="1"></div>
+    <div class="control"><label for="milkyway">Milky Way <strong id="v_milkyway">1.00×</strong></label><input type="range" id="milkyway" min="0" max="2.5" step="0.05" value="1"></div>
+    <div class="control"><label for="twinkle">Twinkle <strong id="v_twinkle">1.00×</strong></label><input type="range" id="twinkle" min="0" max="3" step="0.05" value="1"></div>
+    <div class="control"><label for="exposure">Exposure <strong id="v_exposure">1.00×</strong></label><input type="range" id="exposure" min="0.3" max="2.5" step="0.05" value="1"></div>
     <div class="row2">
-      <div class="control"><label>Seed</label><input type="number" id="seed" value="7" step="1"></div>
-      <div class="control"><label>&nbsp;</label><button class="btn" id="reset" style="width:100%">Reset preset</button></div>
+      <div class="control"><label for="seed">Seed</label><input type="number" id="seed" value="7" min="0" step="1"></div>
+      <div class="control"><span aria-hidden="true">&nbsp;</span><button class="btn" id="reset" style="width:100%">Reset preset</button></div>
     </div>
   </aside>
   <section>
@@ -104,14 +116,14 @@ _STUDIO_HTML = r"""<!doctype html>
     </div>
     <div class="panel transport">
       <button class="btn" id="play">▶ Play</button>
-      <input type="range" id="time" min="0" max="6" step="0.05" value="0">
+      <input type="range" id="time" aria-label="Preview time in seconds" min="0" max="6" step="any" value="0">
       <span class="time" id="tlabel">0.00 / 6.00 s</span>
     </div>
     <div class="panel export">
-      <div class="control"><label>Format</label><select id="fmt"><option value="mp4">MP4 (H.264)</option><option value="gif">GIF loop</option><option value="png">PNG still</option></select></div>
-      <div class="control"><label>Resolution</label><select id="res"><option>640x360</option><option selected>1280x720</option><option>1920x1080</option><option>1080x1920</option><option>1080x1080</option></select></div>
-      <div class="control"><label>Duration (s)</label><input type="number" id="dur" value="6" min="0.5" max="30" step="0.5"></div>
-      <div class="control"><label>FPS</label><input type="number" id="fps" value="24" min="1" max="60" step="1"></div>
+      <div class="control"><label for="fmt">Format</label><select id="fmt"><option value="mp4">MP4 (H.264)</option><option value="gif">GIF loop</option><option value="png">PNG still</option></select></div>
+      <div class="control"><label for="res">Resolution</label><select id="res"><option>640x360</option><option selected>1280x720</option><option>1920x1080</option><option>1080x1920</option><option>1080x1080</option></select></div>
+      <div class="control"><label for="dur">Duration (s)</label><input type="number" id="dur" value="6" min="0.5" max="30" step="0.5"></div>
+      <div class="control"><label for="fps">FPS</label><input type="number" id="fps" value="24" min="1" max="60" step="1"></div>
       <button class="btn primary" id="export">Export</button>
     </div>
     <p class="desc" id="desc"></p>
@@ -124,6 +136,7 @@ const $ = (id) => document.getElementById(id);
 
 function params() {
   const q = new URLSearchParams({ preset, seed: $("seed").value || "7", duration: $("dur").value || "6",
+    format: $("fmt").value, resolution: $("res").value, fps: $("fps").value,
     time: $("time").value, stars: $("stars").value, aurora: $("aurora").value, meteors: $("meteors").value,
     milkyway: $("milkyway").value, twinkle: $("twinkle").value, exposure: $("exposure").value });
   return q;
@@ -138,7 +151,7 @@ function refresh() {
   if (playing) q.set("small", "1");
   const img = new Image();
   img.onload = () => {
-    if (mine <= token) $("view").src = img.src;
+    if (mine === token && (!dirty || playing)) $("view").src = img.src;
     pending = false; $("busy").classList.remove("on");
     if (dirty) { dirty = false; refresh(); }
   };
@@ -159,7 +172,10 @@ function selectPreset(name) {
   preset = name;
   const p = meta.presets.find((x) => x.name === name);
   ["stars", "aurora", "meteors", "milkyway", "twinkle", "exposure"].forEach((id) => { $(id).value = 1; });
-  $("time").value = 0;
+  $("aurora").value = p.aurora > 0 ? 1 : 0;
+  $("meteors").value = p.meteor_rate > 0 ? 1 : 0;
+  $("milkyway").value = p.milkyway > 0 ? 1 : 0;
+  $("time").value = $("fmt").value === "png" ? p.still_time : 0;
   $("seed").value = p.seed;
   document.querySelectorAll(".pbtn").forEach((b) => b.classList.toggle("active", b.dataset.name === name));
   $("chip_preset").textContent = name;
@@ -181,21 +197,32 @@ async function boot() {
 }
 
 ["stars", "aurora", "meteors", "milkyway", "twinkle", "exposure"].forEach((id) => $(id).addEventListener("input", () => { labels(); refresh(); }));
-$("seed").addEventListener("change", refresh);
+["seed", "res", "fps"].forEach((id) => $(id).addEventListener("change", refresh));
+$("fmt").addEventListener("change", () => {
+  $("time").value = $("fmt").value === "png" ? meta.presets.find(p => p.name === preset).still_time : 0;
+  refresh();
+});
 $("time").addEventListener("input", refresh);
 $("dur").addEventListener("change", () => { $("time").max = $("dur").value; refresh(); });
 $("reset").onclick = () => selectPreset(preset);
 $("play").onclick = () => {
   playing = !playing;
   $("play").textContent = playing ? "❚❚ Pause" : "▶ Play";
-  if (timer) clearInterval(timer);
-  if (playing) timer = setInterval(() => {
-    const d = parseFloat($("dur").value) || 6;
-    let t = parseFloat($("time").value) + d / 48;
-    if (t >= d) t -= d;
-    $("time").value = t.toFixed(2);
-    refresh();
-  }, 120);
+  if (timer !== null) clearInterval(timer);
+  timer = null;
+  if (playing) {
+    // The timer limits preview requests. Advance by elapsed seconds even
+    // when the previous frame took longer than one refresh interval.
+    let last = performance.now();
+    timer = setInterval(() => {
+      const now = performance.now(), elapsed = (now - last) / 1000;
+      last = now;
+      const d = parseFloat($("dur").value);
+      if (!(d > 0)) return;
+      $("time").value = String((parseFloat($("time").value) + elapsed) % d);
+      refresh();
+    }, 120);
+  }
 };
 
 $("export").onclick = async () => {
@@ -209,8 +236,9 @@ $("export").onclick = async () => {
     const blob = await res.blob();
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = "starvault-" + preset + "." + body.format;
+    a.download = "starvault-" + body.preset + "." + body.format;
     a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     $("status").textContent = "exported " + a.download;
   } catch (e) {
     $("status").textContent = "export failed: " + e.message;
@@ -236,7 +264,10 @@ def _float(q: dict, key: str) -> float | None:
     v = v[0] if isinstance(v, list) else v
     if v in ("", "null", "None"):
         return None
-    return float(v)
+    value = float(v)
+    if not math.isfinite(value):
+        raise ValueError(f"{key} must be finite")
+    return value
 
 
 def parse_request(q: dict) -> tuple[str, dict, dict]:
@@ -263,13 +294,21 @@ def parse_request(q: dict) -> tuple[str, dict, dict]:
         ov["twinkle"] = base.twinkle * max(0.0, min(twinkle, 4.0))
     exposure = _float(q, "exposure")
     if exposure is not None:
-        ov["extra"] = {**base.extra, "exposure": max(0.05, min(exposure, 4.0))}
-    seed = _float(q, "seed")
+        if not 0 < exposure <= 4:
+            raise ValueError("exposure must be positive and at most 4")
+        ov["extra"] = {**base.extra, "exposure": exposure}
+    seed = _one(q, "seed", "")
+    duration = _float(q, "duration")
+    fps = _float(q, "fps")
+    if duration is not None and not 0.2 <= duration <= 60:
+        raise ValueError("duration must be in [0.2, 60] seconds")
+    if fps is not None and not 1 <= fps <= 60:
+        raise ValueError("fps must be in [1, 60]")
     settings = {
-        "seed": int(seed) if seed is not None else None,
+        "seed": int(seed) if seed else None,
         "time": _float(q, "time") or 0.0,
-        "duration": max(0.2, min(_float(q, "duration") or 6.0, 60.0)),
-        "fps": max(1.0, min(_float(q, "fps") or 24.0, 60.0)),
+        "duration": duration or 6.0,
+        "fps": fps or 24.0,
         "small": _one(q, "small", "0") == "1",
     }
     return preset, ov, settings
@@ -288,17 +327,33 @@ def meta() -> dict:
                 "meteor_rate": PRESETS[n].meteor_rate,
                 "milkyway": PRESETS[n].milkyway,
                 "seed": PRESETS[n].seed,
+                "still_time": PRESETS[n].still_time,
             }
             for n in PRESET_NAMES
         ]
     }
 
 
+def _resolution(q: dict, *, limit: int | None = None) -> tuple[int, int]:
+    parts = _one(q, "resolution", "1280x720").lower().split("x")
+    if len(parts) != 2:
+        raise ValueError("resolution must look like 1280x720")
+    w, h = map(int, parts)
+    _check_size(w, h)
+    if limit and max(w, h) > limit:
+        ratio = limit / max(w, h)
+        w, h = round(w * ratio), round(h * ratio)
+        _check_size(w, h)
+    return w, h
+
+
 def render_preview_png(q: dict) -> bytes:
     preset, ov, s = parse_request(q)
-    w, h = (480, 270) if s["small"] else (PREVIEW_W, PREVIEW_H)
-    img = render_still(preset, width=w, height=h, time=s["time"], seed=s["seed"],
-                       loop_seconds=s["duration"], **ov)
+    w, h = _resolution(q, limit=480 if s["small"] else PREVIEW_W)
+    still = _one(q, "format", "png") == "png"
+    t = s["time"] if "time" in q or not still else PRESETS[preset].still_time
+    scene = SkyScene(preset, seed=s["seed"], loop_seconds=s["duration"], **ov)
+    img = to_uint8(scene.render(t, w, h, still=still))
     buf = io.BytesIO()
     Image.fromarray(img).save(buf, "PNG")
     return buf.getvalue()
@@ -309,18 +364,13 @@ def export_bytes(body: dict) -> tuple[bytes, str, str]:
     fmt = str(body.get("format", "mp4"))
     if fmt not in ("png", "gif", "mp4"):
         raise ValueError(f"unknown export format {fmt!r}")
-    res = str(body.get("resolution", "1280x720")).lower().split("x")
-    if len(res) != 2:
-        raise ValueError("resolution must look like 1280x720")
-    width, height = int(res[0]), int(res[1])
-    if fmt == "gif":
-        width, height = min(width, 960), min(height, 960)
+    width, height = _resolution(body, limit=960 if fmt == "gif" else None)
     q = {k: str(v) for k, v in body.items()}
     preset, ov, s = parse_request(q)
     with tempfile.TemporaryDirectory(prefix="starvault-studio-") as tmp:
         out = Path(tmp) / f"starvault-{preset}.{fmt}"
         render_to_file(out, preset, fmt=fmt, width=width, height=height, duration=s["duration"],
-                       fps=s["fps"], time=s["time"], seed=s["seed"], **ov)
+                       fps=s["fps"], time=s["time"] if "time" in body else None, seed=s["seed"], **ov)
         data = out.read_bytes()
     ctype = {"png": "image/png", "gif": "image/gif", "mp4": "video/mp4"}[fmt]
     return data, out.name, ctype

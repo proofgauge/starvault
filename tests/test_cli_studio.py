@@ -55,7 +55,8 @@ def test_cli_render_png(tmp_path, capsys):
     assert main(["render", "-p", "lunar-eclipse", "-o", str(out), "--resolution", "160x90", "--json"]) == 0
     rep = json.loads(capsys.readouterr().out)
     assert rep["frames"] == 1 and rep["format"] == "png"
-    assert Image.open(out).size == (160, 90)
+    with Image.open(out) as image:
+        assert image.size == (160, 90)
 
 
 def test_cli_render_with_overrides(tmp_path):
@@ -105,8 +106,8 @@ def test_render_gif_and_mp4(tmp_path):
 
 def test_proof_sheet(tmp_path):
     out = build_proof_sheet(tmp_path / "sheet.png", cell_width=200)
-    img = Image.open(out)
-    assert img.size[0] > 600 and img.size[1] > 300
+    with Image.open(out) as img:
+        assert img.size[0] > 600 and img.size[1] > 300
     with pytest.raises(ValueError):
         build_proof_sheet(tmp_path / "bad.png", cell_width=100)
 
@@ -162,9 +163,11 @@ def test_studio_http_server():
         assert png[:4] == b"\x89PNG"
         with pytest.raises(urllib.error.HTTPError) as ei:
             urllib.request.urlopen(base + "/nope", timeout=20)
+        ei.value.close()
         assert ei.value.code == 404
         with pytest.raises(urllib.error.HTTPError) as eb:
             urllib.request.urlopen(base + "/api/frame?preset=bad", timeout=20)
+        eb.value.close()
         assert eb.value.code == 400
     finally:
         server.shutdown()
